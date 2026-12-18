@@ -2,6 +2,31 @@
 //! pin. Swapping `receipt-signing.key` as well does not satisfy `--expect-key`
 //! of the original fingerprint.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::assert_is_empty,
+    clippy::needless_pass_by_value,
+    clippy::needless_raw_string_hashes,
+    clippy::manual_assert,
+    clippy::manual_let_else,
+    clippy::redundant_closure_for_method_calls,
+    clippy::map_unwrap_or,
+    clippy::semicolon_if_nothing_returned,
+    clippy::print_stderr,
+    clippy::format_collect,
+    clippy::large_stack_arrays,
+    clippy::ignored_unit_patterns,
+    clippy::redundant_clone,
+    reason = "feature-gated integration test harness"
+)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -98,6 +123,7 @@ fn resign_receipt(log_dir: &Path, new_key: &SigningKey) {
     let strata_key = SigningKey::from_bytes(&strata_seed);
     let msg = signature_message(&header.segment_id, &header.prev_segment_hash, &root);
     let trailer = SegmentTrailer {
+        magic: strata::TRAILER_MAGIC,
         frame_count: frames.len() as u64,
         merkle_root: root,
         signature: strata_key.sign(&msg).to_bytes(),
@@ -552,6 +578,7 @@ fn sign_unsealed_segment(log_dir: &Path, key: &SigningKey) {
     let root = merkle_root(&leaves);
     let msg = signature_message(&header.segment_id, &header.prev_segment_hash, &root);
     let trailer = SegmentTrailer {
+        magic: strata::TRAILER_MAGIC,
         frame_count: leaves.len() as u64,
         merkle_root: root,
         signature: key.sign(&msg).to_bytes(),

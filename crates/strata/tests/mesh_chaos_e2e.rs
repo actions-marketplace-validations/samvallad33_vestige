@@ -8,6 +8,12 @@
 //! - `scheduler::schedule` demand/cost ranking and `index_lies` detection.
 //! - Real loopback QUIC `IrohSession::bind_loopback` bidirectional transport sync.
 
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
+
 use std::fs;
 
 use strata::mesh::{
@@ -186,7 +192,7 @@ fn adversarial_export_archives_policy_mismatch_and_unpaired_writers_fail_closed(
         Err(MeshError::Store(StoreError::Held { .. })) => {}
         other => panic!("unpaired writer under production policy must return Held, got {other:?}"),
     }
-    assert!(store_b.mesh_upsert_contents().is_empty());
+    assert_eq!(store_b.mesh_upsert_contents(), Vec::<String>::new());
 
     // 2. Policy mismatch (`permissive_policy` vs production policy) records `policy_mismatch: true`
     //    and admits zero peer contents!
@@ -195,15 +201,18 @@ fn adversarial_export_archives_policy_mismatch_and_unpaired_writers_fail_closed(
         apply_export(&mut store_b, &perm_export, None, true).expect("policy mismatch handled");
     assert!(mismatch_side.report.policy_mismatch);
     assert_eq!(store_b.mesh_policy_mismatches().len(), 1);
-    assert!(store_b.mesh_upsert_contents().is_empty());
+    assert_eq!(store_b.mesh_upsert_contents(), Vec::<String>::new());
 
     let pack_custom = |entries: &[(&str, &[u8])]| -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        let entry_len = u32::try_from(entries.len()).expect("entry count fits u32");
+        out.extend_from_slice(&entry_len.to_le_bytes());
         for (name, body) in entries {
-            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            let name_len = u32::try_from(name.len()).expect("name len fits u32");
+            let body_len = u32::try_from(body.len()).expect("body len fits u32");
+            out.extend_from_slice(&name_len.to_le_bytes());
             out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&body_len.to_le_bytes());
             out.extend_from_slice(body);
         }
         out
@@ -266,7 +275,22 @@ fn adversarial_export_archives_policy_mismatch_and_unpaired_writers_fail_closed(
 
 #[test]
 fn scheduler_demand_over_cost_and_index_lies_detection() {
-    let seg_bytes = b"header...mem-did:key:writerA-001...trailer";
+    let seg_header = strata::SegmentHeader {
+        magic: strata::SEGMENT_MAGIC,
+        version: strata::SEGMENT_VERSION,
+        segment_id: [0x11; 16],
+        prev_segment_hash: strata::GENESIS_PREV_SEGMENT_HASH,
+    };
+    let payload = b"payload carrying mem-did:key:writerA-001 handle".to_vec();
+    let frame = strata::Frame {
+        kind: 32,
+        payload_blake3: strata::payload_blake3(32, &payload),
+        prev_frame_hash: strata::header_hash(&seg_header),
+        payload,
+    };
+    let mut seg_vec = borsh::to_vec(&seg_header).expect("encode header");
+    seg_vec.extend_from_slice(&borsh::to_vec(&frame).expect("encode frame"));
+    let seg_bytes = seg_vec.as_slice();
     assert!(segment_contains(seg_bytes, "mem-did:key:writerA-001"));
     assert!(!segment_contains(seg_bytes, ""));
 

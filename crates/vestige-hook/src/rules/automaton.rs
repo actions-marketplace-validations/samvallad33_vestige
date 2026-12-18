@@ -148,12 +148,15 @@ pub fn normalize_for_scan(input: &str, lowercase: bool) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
-            '\u{200B}'..='\u{200F}'
-            | '\u{2060}'
+            '\0'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
             | '\u{FEFF}'
             | '\u{00AD}'
             | '\u{034F}'
-            | '\u{180E}' => {}
+            | '\u{180E}'
+            | '\u{E0000}'..='\u{E007F}' => {}
             '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
                 out.push(' ');
             }
@@ -404,15 +407,18 @@ pub fn check_numeric_bound(
     let norm = normalize_for_scan(text, true);
     let mut subject_spans = Vec::new();
     for term in subject_terms {
-        let low = term.to_ascii_lowercase();
+        let low = normalize_for_scan(term, true);
         if low.is_empty() {
             continue;
         }
         let mut off = 0usize;
         while let Some(pos) = norm.get(off..).and_then(|sub| sub.find(&low)) {
             let abs = off + pos;
-            subject_spans.push((abs, abs + low.len()));
-            off = abs + low.len();
+            let end = abs + low.len();
+            if is_word_boundary(&norm, abs, end) {
+                subject_spans.push((abs, end));
+            }
+            off = end;
         }
     }
     if !subject_terms.is_empty() && subject_spans.is_empty() {

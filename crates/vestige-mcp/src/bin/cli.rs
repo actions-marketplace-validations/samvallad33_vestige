@@ -14,7 +14,7 @@ mod glibc_compat;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -164,7 +164,8 @@ struct Cli {
 }
 
 static CLI_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
-static CLI_SERVE_LOCK: OnceLock<fs::File> = OnceLock::new();
+static CLI_SERVE_LOCK: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<fs::File>>>> =
+    OnceLock::new();
 
 #[derive(Debug, Clone, Default, Args)]
 struct SandwichInstallOptions {
@@ -313,6 +314,8 @@ enum Commands {
         dry_run: bool,
         #[arg(long)]
         wrap_mcp: bool,
+        #[arg(long)]
+        uninstall: bool,
         #[arg(long, hide = true)]
         home: Option<PathBuf>,
         #[arg(long)]
@@ -1254,10 +1257,11 @@ fn main() -> anyhow::Result<()> {
             guard,
             dry_run,
             wrap_mcp,
+            uninstall,
             home,
             json,
         } => run_init(
-            git_hooks, repo, force, runtime, guard, dry_run, wrap_mcp, home, json,
+            git_hooks, repo, force, runtime, guard, dry_run, wrap_mcp, uninstall, home, json,
         ),
         Commands::Proxy {
             runtime,
@@ -1325,7 +1329,7 @@ fn main() -> anyhow::Result<()> {
             fail_on_zombie,
         } => {
             let report = vestige_mcp::tools::causal_frontier::run_pr_audit(
-                open_storage().ok().as_deref(),
+                open_storage_readonly().ok().as_deref(),
                 &vestige_mcp::tools::causal_frontier::PrAuditConfig {
                     repo: canon_or_keep(repo),
                     base,
@@ -1365,7 +1369,7 @@ fn main() -> anyhow::Result<()> {
             scope,
         } => {
             let proposed_diff = diff_file.map(fs::read_to_string).transpose()?;
-            let storage = open_storage()?;
+            let storage = open_storage_readonly()?;
             let mut payload = json!({
                 "repoPath": canon_or_keep(repo).display().to_string(),
                 "targets": targets,
@@ -1773,7 +1777,7 @@ fn main() -> anyhow::Result<()> {
             markdown,
             json,
         } => {
-            let storage = open_storage()?;
+            let storage = open_storage_readonly()?;
             let report = vestige_mcp::tools::viral_cli::run_diff_mind(storage.as_ref(), since)
                 .map_err(|e| anyhow::anyhow!(e))?;
             if json {
@@ -2867,7 +2871,7 @@ fn print_distribution_bar(label: &str, count: usize, total: usize, color: &str) 
 }
 
 fn run_health() -> anyhow::Result<()> {
-    let storage = open_storage()?;
+    let storage = open_storage_readonly()?;
     let stats = storage.get_stats()?;
     let strata = is_strata(&storage);
 
@@ -3192,9 +3196,9 @@ struct RestoreRecallResult {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct RestoreMemoryBackup {
     content: String,
+    #[serde(alias = "nodeType")]
     node_type: Option<String>,
     tags: Option<Vec<String>>,
     source: Option<String>,
@@ -3537,7 +3541,11 @@ fn run_migrate_to_strata(
 }
 
 fn run_provenance(command: ProvenanceCommands) -> anyhow::Result<()> {
-    let storage = open_storage()?;
+    let storage = if matches!(command, ProvenanceCommands::Status) {
+        open_storage_readonly()?
+    } else {
+        open_storage()?
+    };
     let value = match command {
         ProvenanceCommands::Quarantine { summary } => {
             vestige_mcp::provenance_log::quarantine(storage.as_ref(), &summary)
@@ -3555,25 +3563,95 @@ fn run_provenance(command: ProvenanceCommands) -> anyhow::Result<()> {
 fn open_storage() -> anyhow::Result<Arc<Storage>> {
     let dir = cli_data_dir()?;
     vestige_mcp::v3_launch::upgrade_or_refuse(&dir.join("vestige.db"))?;
-    if !take_cli_lock(&dir)? {
+    let Some(lock) = take_cli_lock_arc(&dir)? else {
         return Err(served_elsewhere(&dir));
+    };
+    Ok(vestige_mcp::strata_memory::open_with_serve_lock(
+        &dir, lock,
+    )?)
+}
+
+fn copy_dir_for_readonly_snapshot(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".serve.lock"
+            || name_str.ends_with(".lock")
+            || name_str.ends_with(".sock")
+            || name_str == "backups"
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_dir_for_readonly_snapshot(&src_path, &dst_path)?;
+        } else if ft.is_file() {
+            let _ = fs::copy(&src_path, &dst_path);
+        }
     }
-    Ok(vestige_mcp::strata_memory::open(&dir)?)
+    Ok(())
+}
+
+/// Non-blocking read-only storage handle for CLI inspection commands (`stats`, `health`,
+/// `pr-audit`, `fence`, `diff-mind`, `export`, `causal-walk`, `query`, `project`, `compose`,
+/// `provenance status`, etc.) so a running `vestige-mcp` daemon never blocks CLI reads.
+fn open_storage_readonly() -> anyhow::Result<Arc<Storage>> {
+    static SNAPSHOT_GUARDS: OnceLock<std::sync::Mutex<Vec<tempfile::TempDir>>> = OnceLock::new();
+    let dir = cli_data_dir()?;
+    vestige_mcp::v3_launch::upgrade_or_refuse(&dir.join("vestige.db"))?;
+    if let Some(lock) = take_cli_lock_arc(&dir)?
+        && let Ok(direct) = vestige_mcp::strata_memory::open_with_serve_lock(&dir, lock)
+    {
+        return Ok(direct);
+    }
+    let snap = tempfile::Builder::new()
+        .prefix("vestige-cli-ro-")
+        .tempdir()
+        .context("failed to allocate temporary read-only snapshot directory")?;
+    if dir.exists() {
+        copy_dir_for_readonly_snapshot(&dir, snap.path())
+            .with_context(|| format!("failed to snapshot Strata directory {}", dir.display()))?;
+    }
+    let storage = vestige_mcp::strata_memory::open(snap.path())?;
+    let guards = SNAPSHOT_GUARDS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut list) = guards.lock() {
+        list.push(snap);
+    }
+    Ok(storage)
+}
+
+fn take_cli_lock_arc(dir: &Path) -> anyhow::Result<Option<Arc<fs::File>>> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create the data directory {}", dir.display()))?;
+    let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let locks = CLI_SERVE_LOCK.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        let guard = locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(&key) {
+            return Ok(Some(Arc::clone(existing)));
+        }
+    }
+    match vestige_mcp::attach::try_serve_lock(dir)? {
+        Some(lock) => {
+            let shared = Arc::new(lock);
+            let mut guard = locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = guard.entry(key).or_insert_with(|| Arc::clone(&shared));
+            Ok(Some(Arc::clone(entry)))
+        }
+        None => Ok(None),
+    }
 }
 
 fn take_cli_lock(dir: &Path) -> anyhow::Result<bool> {
-    if CLI_SERVE_LOCK.get().is_some() {
-        return Ok(true);
-    }
-    fs::create_dir_all(dir)
-        .with_context(|| format!("failed to create the data directory {}", dir.display()))?;
-    match vestige_mcp::attach::try_serve_lock(dir)? {
-        Some(lock) => {
-            let _ = CLI_SERVE_LOCK.set(lock);
-            Ok(true)
-        }
-        None => Ok(false),
-    }
+    Ok(take_cli_lock_arc(dir)?.is_some())
 }
 
 fn store_holder(dir: &Path) -> String {
@@ -3897,7 +3975,7 @@ fn run_forgotten_lesson(
     scope: Option<String>,
     json_out: bool,
 ) -> anyhow::Result<()> {
-    let storage = open_storage()?;
+    let storage = open_storage_readonly()?;
     let result = tokio::runtime::Runtime::new()?
         .block_on(vestige_mcp::tools::forgotten_lesson::execute(
             &storage,
@@ -3991,7 +4069,7 @@ fn run_export(
         None => None,
     };
     let tag_filter = parse_csv_tags(tags.as_deref());
-    let storage = open_storage()?;
+    let storage = open_storage_readonly()?;
     let all_nodes = fetch_all_nodes(&storage)?;
     let filtered: Vec<&KnowledgeNode> = all_nodes
         .iter()
@@ -4571,26 +4649,40 @@ fn run_init(
     guard: bool,
     dry_run: bool,
     wrap_mcp: bool,
+    uninstall: bool,
     home: Option<PathBuf>,
     json_out: bool,
 ) -> anyhow::Result<()> {
     if git_hooks {
         let repo = hook_repo(repo)?;
-        for line in
-            vestige_mcp::commit_receipt::install_git_hooks(&repo, &env::current_exe()?, force)
-                .map_err(|e| anyhow::anyhow!(e))?
-        {
-            println!("{line}");
-        }
-        if let Ok(proto) = vestige_mcp::tools::distribution::install_git_protocol_wiring(&repo) {
-            println!(
-                "git protocol wired: notes_fetch={} vblame={} bisect_prove={} merge_driver={} monorepo_scopes={}",
-                proto.notes_fetch_configured,
-                proto.vblame_alias_configured,
-                proto.bisect_prove_alias_configured,
-                proto.merge_driver_configured,
-                proto.monorepo_scopes.len()
-            );
+        if uninstall {
+            let report = vestige_mcp::tools::distribution::run_clean_uninstall(
+                &cli_data_dir()?,
+                Some(&repo),
+                dry_run,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            for item in &report.removed_items {
+                println!("removed: {item}");
+            }
+        } else {
+            for line in
+                vestige_mcp::commit_receipt::install_git_hooks(&repo, &env::current_exe()?, force)
+                    .map_err(|e| anyhow::anyhow!(e))?
+            {
+                println!("{line}");
+            }
+            if let Ok(proto) = vestige_mcp::tools::distribution::install_git_protocol_wiring(&repo)
+            {
+                println!(
+                    "git protocol wired: notes_fetch={} vblame={} bisect_prove={} merge_driver={} monorepo_scopes={}",
+                    proto.notes_fetch_configured,
+                    proto.vblame_alias_configured,
+                    proto.bisect_prove_alias_configured,
+                    proto.merge_driver_configured,
+                    proto.monorepo_scopes.len()
+                );
+            }
         }
         if runtime.is_none() && !guard && !wrap_mcp {
             return Ok(());
@@ -4612,6 +4704,7 @@ fn run_init(
             guard,
             dry_run,
             wrap_mcp,
+            uninstall,
         },
     )
     .map_err(|e| anyhow::anyhow!(e))?;
@@ -4852,7 +4945,7 @@ fn run_scan_secrets(
     json_output: bool,
     limit: Option<usize>,
 ) -> anyhow::Result<()> {
-    let storage = open_storage()?;
+    let storage = open_storage_readonly()?;
     let mut scanned = 0_usize;
     let mut hits = Vec::new();
 
@@ -5073,7 +5166,7 @@ fn run_causal_walk(
 ) -> anyhow::Result<()> {
     use vestige_core::advanced::causal_walk as cw;
 
-    let storage = open_storage()?;
+    let storage = open_storage_readonly()?;
     let node_id = node_id
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty());
@@ -5901,8 +5994,8 @@ fn resolve_rule_tags(
 
     let rt = current_thread_rt().ok()?;
     let mut resolved = Vec::with_capacity(tags.len());
-    if take_cli_lock(data_dir).ok()? {
-        let storage = vestige_mcp::strata_memory::open(data_dir).ok()?;
+    if let Some(lock) = take_cli_lock_arc(data_dir).ok().flatten() {
+        let storage = vestige_mcp::strata_memory::open_with_serve_lock(data_dir, lock).ok()?;
         let cognitive = Arc::new(tokio::sync::Mutex::new(
             vestige_mcp::cognitive::CognitiveEngine::new(),
         ));
@@ -5951,7 +6044,7 @@ fn run_recall(
 ) -> anyhow::Result<()> {
     use vestige_mcp::cognitive::CognitiveEngine;
 
-    let storage = open_storage()?;
+    let storage = open_storage_readonly()?;
     let rt = tokio::runtime::Runtime::new()?;
     let recall_handle = |args: Value| -> anyhow::Result<Value> {
         let cognitive = Arc::new(tokio::sync::Mutex::new(CognitiveEngine::new()));
@@ -6124,7 +6217,7 @@ fn run_project(
 
     let format = ProjectionFormat::parse(&format)
         .ok_or_else(|| anyhow::anyhow!("unknown format '{format}'; use claude-md or memory-md"))?;
-    let storage = open_storage()?;
+    let storage = open_storage_readonly()?;
     let projection = projection::project(
         &storage,
         &ProjectionOptions {
@@ -6322,7 +6415,7 @@ fn run_compose(
     scope: Option<String>,
     json_out: bool,
 ) -> anyhow::Result<()> {
-    let storage = open_storage()?;
+    let storage = open_storage_readonly()?;
     let strata = is_strata(&storage);
     if strata {
         return run_ghostlink_propose(&storage, limit, lens, tags, scope, json_out);
@@ -6597,13 +6690,18 @@ async fn open_cli_attach_point(
 
 #[allow(
     clippy::needless_pass_by_value,
-    clippy::unnecessary_wraps,
     reason = "CLI subcommand handler receives owned clap arguments and matches Result<()> dispatch"
 )]
 fn run_gate_hook(source: String, write_receipt: bool) -> anyhow::Result<()> {
     use std::io::Read;
+    const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
     let mut raw = String::new();
-    let _ = std::io::stdin().read_to_string(&mut raw);
+    let n = std::io::stdin()
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_string(&mut raw)?;
+    if n as u64 > MAX_STDIN_BYTES {
+        anyhow::bail!("stdin payload exceeds {MAX_STDIN_BYTES} byte cap");
+    }
     let req = vestige_mcp::native_gate::request_from_hook_stdin(&source, &raw);
     let mut verdict = vestige_mcp::native_gate::evaluate_gate_request(req.clone());
     let mut decision_override = None;
@@ -6751,8 +6849,14 @@ fn run_gate_verify_gpu(script: PathBuf, summary: Option<String>) -> anyhow::Resu
 )]
 fn run_hook_dispatch(runtime: String, event: String, write_receipt: bool) -> anyhow::Result<()> {
     use std::io::Read;
+    const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
     let mut raw = String::new();
-    let _ = std::io::stdin().read_to_string(&mut raw);
+    let n = std::io::stdin()
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_string(&mut raw)?;
+    if n as u64 > MAX_STDIN_BYTES {
+        anyhow::bail!("stdin payload exceeds {MAX_STDIN_BYTES} byte cap");
+    }
     let res = vestige_mcp::native_hook::dispatch_native_hook(&runtime, &event, &raw, write_receipt);
     if let Some(err) = res.stderr_message {
         eprintln!("{err}");

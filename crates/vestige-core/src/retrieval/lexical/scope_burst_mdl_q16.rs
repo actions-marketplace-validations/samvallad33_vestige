@@ -51,7 +51,6 @@ pub(in crate::retrieval) struct TurnSpanMdl {
 }
 
 /// Closed-class roleplay/essay meta-prompt penalty check (zero open-class wordlists).
-/// hardcode-scan: closed-class (meta-prompt imperative roleplay and editing openers)
 fn is_meta_prompt_frame(low: &str) -> bool {
     let t = low.trim_start();
     [
@@ -81,7 +80,9 @@ pub(in crate::retrieval) fn score_turn_pool_scope_mdl_q16(
     }
     let nt = (ix.turns.len() as u64).max(2);
     let log_nt = log2_q16(nt + 1);
-    let avgdl = (ix.t_own_stats.avg[0].max(ix.t_own_stats.avg[1]).max(12.0)) as u64;
+    let avgdl = (ix.t_own_stats.avg[0] as u64)
+        .max(ix.t_own_stats.avg[1] as u64)
+        .max(12);
 
     let n_g = plan.groups.len().min(62);
     let mut g_ic = vec![0u64; n_g];
@@ -115,7 +116,6 @@ pub(in crate::retrieval) fn score_turn_pool_scope_mdl_q16(
         .collect();
 
     let ql = q_text.to_ascii_lowercase();
-    // hardcode-scan: closed-class (1st-person query pronouns)
     let q_1sg = [" i ", " my ", " me ", "i'm ", "i've ", "i'd "]
         .iter()
         .any(|p| ql.contains(p))

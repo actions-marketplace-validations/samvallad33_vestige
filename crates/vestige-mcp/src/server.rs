@@ -346,17 +346,6 @@ fn shown_memory(tool_name: &str, args: Option<&Value>, result: &Value) -> Option
     Some((id.to_string(), reason.chars().take(2000).collect()))
 }
 
-fn dashboard_port() -> u16 {
-    let serving = crate::dashboard::SERVING_PORT.load(Ordering::Relaxed);
-    if serving > 0 {
-        return serving;
-    }
-    std::env::var("VESTIGE_DASHBOARD_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(3927)
-}
-
 pub(crate) fn static_instructions() -> String {
     let mode = std::env::var("VESTIGE_SYSTEM_PROMPT_MODE").unwrap_or_default();
     let mut instructions = if mode.eq_ignore_ascii_case("full") {
@@ -529,7 +518,6 @@ fn with_action(args: Option<Value>, action: &str) -> Option<Value> {
 
 const STRATA_WITHHELD_TOOLS: &[&str] = &["purge", "delete_knowledge"];
 
-// hardcode-scan: protocol (MCP withheld tool/action wire schema names)
 const STRATA_WITHHELD_ACTIONS: &[(&str, &str, Option<&str>)] = &[
     ("memory", "purge", None),
     ("memory", "delete", None),
@@ -656,6 +644,41 @@ fn unified_operation(request: &CallToolRequest) -> Result<CallToolRequest, Strin
         name,
         arguments: args,
     })
+}
+
+fn is_hook_scoped_request(request: &CallToolRequest) -> bool {
+    let args = request.arguments.as_ref();
+    let action = args
+        .and_then(|a| a.get("action"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match (request.name.as_str(), action) {
+        ("session", "start") => args.is_some_and(tools::session_unified::uses_context_packet),
+        ("session_start", _) => args.is_some_and(|a| {
+            a.get("memory_hook").is_some()
+                || a.get("format").and_then(Value::as_str) == Some("capsule")
+        }),
+        ("curate", "maintain") => {
+            args.and_then(|a| a.pointer("/params/action"))
+                .and_then(Value::as_str)
+                == Some("backup")
+        }
+        ("recall", _) | ("session", "reflex") | ("maintain", "backup") => true,
+        _ => false,
+    }
+}
+
+fn is_hook_scoped_operation(operation: &CallToolRequest) -> bool {
+    let args = operation.arguments.as_ref();
+    match operation.name.as_str() {
+        "recall" | "reflex" => true,
+        "session_start" => args.is_some_and(|a| {
+            a.get("memory_hook").is_some()
+                || a.get("format").and_then(Value::as_str) == Some("capsule")
+        }),
+        "maintain" => args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("backup"),
+        _ => false,
+    }
 }
 
 fn graph_family_action(tool: &str, arguments: Option<&Value>) -> Option<String> {
@@ -913,6 +936,7 @@ fn build_tool(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionAuthority {
     Agent,
+    HookScoped,
     ControlPlane,
 }
 
@@ -1001,6 +1025,11 @@ impl McpServer {
         Self::new_inner(storage, cognitive, Some(event_tx))
     }
 
+    pub fn with_hook_scoped_authority(mut self) -> Self {
+        self.authority = SessionAuthority::HookScoped;
+        self
+    }
+
     pub fn with_control_plane_authority(mut self) -> Self {
         self.authority = SessionAuthority::ControlPlane;
         self
@@ -1010,9 +1039,13 @@ impl McpServer {
         self.authority == SessionAuthority::ControlPlane
     }
 
+    pub fn is_hook_scoped(&self) -> bool {
+        self.authority == SessionAuthority::HookScoped
+    }
+
     pub fn tool_surface(&self) -> ToolSurface {
         match self.authority {
-            SessionAuthority::Agent => ToolSurface::Agent3Tool,
+            SessionAuthority::Agent | SessionAuthority::HookScoped => ToolSurface::Agent3Tool,
             SessionAuthority::ControlPlane => ToolSurface::ControlPlane,
         }
     }
@@ -1393,9 +1426,10 @@ impl McpServer {
             tools::compact::unfold_arguments(&request.name, arguments);
         }
 
-        if !self.is_control_plane()
-            && !matches!(request.name.as_str(), "recall" | "causal_walk" | "remember")
-        {
+        let agent_request_allowed =
+            matches!(request.name.as_str(), "recall" | "causal_walk" | "remember")
+                || (self.is_hook_scoped() && is_hook_scoped_request(&request));
+        if !self.is_control_plane() && !agent_request_allowed {
             audit_legacy_call(self.storage.as_ref(), &request.name);
             return call_tool_error(format!(
                 "TOOL_NOT_EXPOSED_TO_AGENT: tool '{}' is disabled on the agent MCP surface. Vestige exposes strictly 3 tools to agents: 'recall' (read), 'causal_walk' (walk/fence/prove), and 'remember' (write, supersede via supersedes=[...], or close via closes=[...]).",
@@ -1405,12 +1439,12 @@ impl McpServer {
 
         let operation =
             unified_operation(&request).map_err(|e| JsonRpcError::invalid_params(&e))?;
-        if !self.is_control_plane()
-            && !matches!(
-                operation.name.as_str(),
-                "recall" | "causal_walk" | "remember"
-            )
-        {
+        let agent_operation_allowed = matches!(
+            operation.name.as_str(),
+            "recall" | "causal_walk" | "remember"
+        ) || (self.is_hook_scoped()
+            && is_hook_scoped_operation(&operation));
+        if !self.is_control_plane() && !agent_operation_allowed {
             audit_legacy_call(self.storage.as_ref(), &request.name);
             return call_tool_error(format!(
                 "TOOL_NOT_EXPOSED_TO_AGENT: operation '{}' via '{}' is disabled on the agent MCP surface.",
@@ -1423,7 +1457,7 @@ impl McpServer {
         let call_started = std::time::Instant::now();
 
         if operation_name == tools::reflex::NAME {
-            let value = tools::reflex::execute(
+            match tools::reflex::execute(
                 &self.storage,
                 &self.cognitive,
                 &self.output_config,
@@ -1431,18 +1465,21 @@ impl McpServer {
                 operation.arguments,
             )
             .await
-            .unwrap_or_else(|error| {
-                warn!(%error, "reflex answered empty");
-                json!({})
-            });
-            return call_tool_json(value, false, None);
+            {
+                Ok(value) => return call_tool_json(value, false, None),
+                Err(error) => {
+                    warn!(%error, "reflex execution failed");
+                    return call_tool_json(json!({ "error": error }), true, None);
+                }
+            }
         }
 
         // Wait for reflex above: hook payloads embed raw terminal stderr/stdout.
         // Every other tool passes unconditionally through SanitizedArgs.
         let mut operation = operation;
         if let Some(args_val) = operation.arguments.take() {
-            match crate::unicode_firewall::SanitizedArgs::parse(args_val) {
+            match crate::unicode_firewall::SanitizedArgs::parse_for_tool(&operation.name, args_val)
+            {
                 Ok(sanitized) => {
                     operation.arguments = Some(sanitized.into_inner());
                 }
@@ -1673,16 +1710,59 @@ impl McpServer {
                     recompute_tokens(content);
                 }
             }
-            if let Some((id, _)) = shown_memory(&operation_name, operation_args.as_ref(), content)
+            let active_dash_port = crate::dashboard::SERVING_PORT.load(Ordering::Relaxed);
+            if active_dash_port > 0
+                && let Some((id, _)) =
+                    shown_memory(&operation_name, operation_args.as_ref(), content)
                 && let Some(object) = content.as_object_mut()
             {
                 object.insert(
                     "dashboard".to_string(),
                     json!({
-                        "url": format!("http://127.0.0.1:{}/dashboard/memory?id={id}", dashboard_port()),
+                        "url": format!("http://127.0.0.1:{active_dash_port}/dashboard/memory?id={id}"),
                         "note": "Every open Vestige dashboard is now inside this memory, showing your reason. Give the user this link if theirs is not open."
                     }),
                 );
+            }
+            if operation_name == "session_start"
+                && operation_args
+                    .as_ref()
+                    .and_then(|a| a.get("memory_hook"))
+                    .is_none()
+                && content.get("focusing_space").is_none()
+            {
+                let sc = operation_args
+                    .as_ref()
+                    .and_then(|a| a.get("scope"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Ok(inv) =
+                    crate::cognitive_kernel::build_focusing_inventory(self.storage.as_ref(), sc, 4)
+                    && let Some(obj) = content.as_object_mut()
+                {
+                    obj.insert(
+                        "focusing_space".to_string(),
+                        json!({
+                            "clear_space_ratio_bps": inv
+                                .pointer("/clearingSpace/clear_space_ratio_bps")
+                                .cloned()
+                                .unwrap_or_else(|| json!(10000)),
+                            "space_saturated": inv
+                                .pointer("/clearingSpace/space_saturated")
+                                .cloned()
+                                .unwrap_or(Value::Bool(false)),
+                            "total_unresolved": inv
+                                .pointer("/clearingSpace/total_unresolved")
+                                .cloned()
+                                .unwrap_or_else(|| json!(0)),
+                            "lead_crux": inv
+                                .pointer("/clearingSpace/lead_crux")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        }),
+                    );
+                }
             }
             self.emit_tool_event(&operation_name, operation_args.as_ref(), content);
             tools::reflex::record_retirement(

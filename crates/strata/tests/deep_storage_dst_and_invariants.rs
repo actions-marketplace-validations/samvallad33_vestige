@@ -19,6 +19,7 @@ use strata::migrate::records::{
 };
 use strata::{ActiveHeadSig, MAX_BATCH_FRAMES, StrataError, StrataLog, read_active_head_sig};
 
+#[cfg(test)]
 fn find_active_segment(dir: &Path) -> std::path::PathBuf {
     let mut segs: Vec<std::path::PathBuf> = fs::read_dir(dir)
         .expect("read_dir")
@@ -46,7 +47,8 @@ fn torn_write_every_byte_offset_truncates_unacked_tail_while_acked_corruption_ha
         let seg = find_active_segment(ref_dir.path());
         fs::read(&seg).expect("read full seg")
     };
-    let unacked_wire = &full_seg_bytes[frame1_len as usize..];
+    let cut_from = usize::try_from(frame1_len).expect("frame1_len fits usize");
+    let unacked_wire = &full_seg_bytes[cut_from..];
     assert!(unacked_wire.len() > 40, "expected full frame wire bytes");
 
     // 1. Exhaustive byte-offset truncation sweep `1..unacked_wire.len()` above `last_acked_seq`:
@@ -452,4 +454,96 @@ proptest! {
             prop_assert!(r_t1 >= r_t30 - 1e-12);
         }
     }
+}
+
+#[test]
+fn missing_head_sig_with_present_head_state_fails_closed_and_torn_genesis_recovers() {
+    // 1. Deleting ONLY `head.sig` while leaving `head.state` intact on a non-empty log MUST fail closed.
+    let dir = tempfile::tempdir().expect("missing-head-sig-with-state");
+    let seed = [0x4Au8; 32];
+    {
+        let log = StrataLog::open_seeded(dir.path(), seed).expect("open");
+        log.append(1, b"committed-payload").expect("append");
+    }
+    assert!(dir.path().join("head.state").exists());
+    assert!(dir.path().join("head.sig").exists());
+    fs::remove_file(dir.path().join("head.sig")).expect("delete head.sig only");
+
+    let ro = strata::verify::verify_path(dir.path());
+    assert!(
+        !ro.ok,
+        "verify_path must fail closed when head.state exists without head.sig: {}",
+        ro.json
+    );
+    match StrataLog::open_seeded(dir.path(), seed) {
+        Err(StrataError::Halt(_)) => {}
+        other => panic!("open must Halt when head.state exists without head.sig, got {other:?}"),
+    }
+
+    // 2. Torn unacked genesis batch on segment 0 (genesis `head.sig` at seq 0, NO `head.state`)
+    //    must recover cleanly to seq 0 and accept new appends.
+    let genesis_dir = tempfile::tempdir().expect("torn-genesis-batch");
+    let genesis_seed = [0x5Bu8; 32];
+    {
+        let _log = StrataLog::open_seeded(genesis_dir.path(), genesis_seed).expect("init genesis");
+    }
+    assert!(
+        !genesis_dir.path().join("head.state").exists(),
+        "fresh genesis store has no head.state yet"
+    );
+    assert!(
+        genesis_dir.path().join("head.sig").exists(),
+        "fresh genesis store writes signed genesis head.sig"
+    );
+    let seg0 = find_active_segment(genesis_dir.path());
+    {
+        // Append a torn/corrupted unacked frame batch exceeding FRAME_FIXED_WIRE_SIZE
+        // (declared length 4 bytes + bad payload/CRC so `is_torn_final_write` alone would be false).
+        let mut torn_batch = Vec::new();
+        torn_batch.extend_from_slice(&4u32.to_le_bytes());
+        torn_batch.push(1u8);
+        torn_batch.extend_from_slice(b"torn");
+        torn_batch.extend_from_slice(&[0xDE; 64]);
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(&seg0)
+            .expect("open seg0");
+        f.write_all(&torn_batch).expect("write torn genesis batch");
+        f.sync_all().expect("sync seg0");
+    }
+    {
+        let recovered =
+            StrataLog::open_seeded(genesis_dir.path(), genesis_seed).expect("recover torn genesis");
+        assert_eq!(recovered.head().last_acked_seq, 0);
+        let ack = recovered
+            .append(1, b"post-genesis-recovery")
+            .expect("append after recovery");
+        assert_eq!(ack.seq, 1);
+    }
+    let verify_genesis = strata::verify::verify_path(genesis_dir.path());
+    assert!(
+        verify_genesis.ok,
+        "recovered genesis log must verify green: {}",
+        verify_genesis.json
+    );
+
+    // 3. Rapid concurrent `head.state`/`head.sig` reads during commits must never fail publish_staged.
+    let conc_dir = tempfile::tempdir().expect("publish-staged-concurrent-readers");
+    let conc_seed = [0x6Cu8; 32];
+    let log = StrataLog::open_seeded(conc_dir.path(), conc_seed).expect("open conc");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_stop = std::sync::Arc::clone(&stop);
+    let reader_path = conc_dir.path().to_path_buf();
+    let reader = std::thread::spawn(move || {
+        while !reader_stop.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = fs::read(reader_path.join("head.state"));
+            let _ = fs::read(reader_path.join("head.sig"));
+        }
+    });
+    for i in 0..32u32 {
+        log.append(1, format!("concurrent-commit-{i}").as_bytes())
+            .expect("publish_staged must survive concurrent readers");
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    reader.join().expect("reader thread");
 }

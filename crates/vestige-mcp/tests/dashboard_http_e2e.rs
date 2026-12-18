@@ -1,4 +1,27 @@
 #![allow(
+    clippy::pedantic,
+    clippy::redundant_clone,
+    clippy::nonminimal_bool,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::unused_async,
+    clippy::unused_self,
+    clippy::used_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::map_unwrap_or,
+    clippy::redundant_closure,
+    clippy::manual_assert,
+    clippy::unnecessary_debug_formatting,
+    clippy::unreadable_literal,
+    clippy::needless_continue,
+    clippy::indexing_slicing,
+    clippy::const_is_empty,
+    clippy::overly_complex_bool_expr,
+    dead_code,
+    reason = "integration test suite style allowances"
+)]
+#![allow(
     unsafe_code,
     reason = "Rust 2024 std::env::set_var in isolated Sanhedrin symlink E2E test"
 )]
@@ -28,6 +51,8 @@ use vestige_core::memory::IngestInput;
 const PORT: u16 = 47512;
 const HOST: &str = "127.0.0.1:47512";
 const OWN_ORIGIN: &str = "http://127.0.0.1:47512";
+const TEST_DASHBOARD_TOKEN: &str = "vestige-dashboard-e2e-token-0123456789abcdef";
+const TEST_DASHBOARD_AUTH: &str = "Bearer vestige-dashboard-e2e-token-0123456789abcdef";
 
 fn strata() -> (tempfile::TempDir, Arc<Storage>) {
     let dir = tempfile::tempdir().unwrap();
@@ -63,14 +88,24 @@ fn link(storage: &Arc<Storage>, source: &str, target: &str) {
 }
 
 fn router(storage: &Arc<Storage>) -> Router {
-    vestige_mcp::dashboard::build_router(Arc::clone(storage), None, PORT).0
+    let state = vestige_mcp::dashboard::state::AppState::new(Arc::clone(storage), None);
+    vestige_mcp::dashboard::build_guarded_router(
+        state,
+        vestige_mcp::dashboard::AccessGuard::with_token(PORT, Some(TEST_DASHBOARD_TOKEN)),
+    )
+    .0
 }
 
 fn router_with_engine(storage: &Arc<Storage>) -> Router {
     let cognitive = Arc::new(tokio::sync::Mutex::new(
         vestige_mcp::cognitive::CognitiveEngine::new(),
     ));
-    vestige_mcp::dashboard::build_router(Arc::clone(storage), Some(cognitive), PORT).0
+    let state = vestige_mcp::dashboard::state::AppState::new(Arc::clone(storage), Some(cognitive));
+    vestige_mcp::dashboard::build_guarded_router(
+        state,
+        vestige_mcp::dashboard::AccessGuard::with_token(PORT, Some(TEST_DASHBOARD_TOKEN)),
+    )
+    .0
 }
 
 struct Reply {
@@ -110,9 +145,12 @@ async fn send(
     }
 }
 
-/// A same-origin request from the dashboard's own page.
+/// A same-origin authenticated request from the dashboard's own page.
 async fn own(app: &Router, method: &str, uri: &str, body: Option<&str>) -> Reply {
     let mut headers = vec![("host", HOST), ("origin", OWN_ORIGIN)];
+    if !matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        headers.push(("authorization", TEST_DASHBOARD_AUTH));
+    }
     if body.is_some() {
         headers.push(("content-type", "application/json"));
     }
@@ -285,12 +323,37 @@ async fn the_dashboards_own_origin_still_writes() {
     let before = storage.get_node(&target).unwrap().unwrap().reps;
     let app = router(&storage);
 
+    // Forged or bare Origin WITHOUT Authorization: Bearer must be rejected 401 (zero Origin bypass).
+    for origin in [OWN_ORIGIN, "http://localhost:47512"] {
+        let unauth = send(
+            &app,
+            "POST",
+            &format!("/api/memories/{target}/promote"),
+            &[("host", HOST), ("origin", origin)],
+            None,
+        )
+        .await;
+        assert_eq!(
+            unauth.status,
+            StatusCode::UNAUTHORIZED,
+            "bare Origin without Bearer token must be rejected ({origin}): {}",
+            unauth.body
+        );
+        assert_eq!(unauth.json()["code"], "auth_required");
+    }
+    assert_eq!(storage.get_node(&target).unwrap().unwrap().reps, before);
+
+    // Same-origin dashboard write WITH Authorization: Bearer succeeds.
     for origin in [OWN_ORIGIN, "http://localhost:47512"] {
         let reply = send(
             &app,
             "POST",
             &format!("/api/memories/{target}/promote"),
-            &[("host", HOST), ("origin", origin)],
+            &[
+                ("host", HOST),
+                ("origin", origin),
+                ("authorization", TEST_DASHBOARD_AUTH),
+            ],
             None,
         )
         .await;
@@ -521,8 +584,11 @@ async fn backfill_is_available_and_http_preview_writes_nothing() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 rows.extend(snapshot(&path));
-            } else if path.file_name().and_then(|n| n.to_str()) == Some("strata.lock") {
-                // Live store holds mandatory exclusive LockFileEx on Windows; skip lock file before reading.
+            } else if matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("strata.lock" | ".serve.lock")
+            ) {
+                // Live store holds mandatory exclusive LockFileEx on Windows; skip lock files before reading.
                 continue;
             } else {
                 rows.push((path.clone(), std::fs::read(path).unwrap()));
@@ -741,7 +807,10 @@ async fn traces_list_each_memorys_recorded_history_as_a_run() {
 async fn consolidate_on_a_strata_log_is_refused_not_reported_as_a_zero_pass() {
     let (_dir, storage) = strata();
     remember(&storage, "a memory consolidation would not touch", &[]);
-    let (app, state) = vestige_mcp::dashboard::build_router(Arc::clone(&storage), None, PORT);
+    let (app, state) = vestige_mcp::dashboard::build_guarded_router(
+        vestige_mcp::dashboard::state::AppState::new(Arc::clone(&storage), None),
+        vestige_mcp::dashboard::AccessGuard::with_token(PORT, Some(TEST_DASHBOARD_TOKEN)),
+    );
     let mut events = state.subscribe();
 
     let reply = own(&app, "POST", "/api/consolidate", None).await;
@@ -1015,6 +1084,49 @@ async fn observatory_coop_coep_cinema_proof_frame_and_precedent_execution_fields
             .get("cross-origin-embedder-policy")
             .and_then(|v| v.to_str().ok()),
         Some("require-corp")
+    );
+    let csp_hdr = resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("content-security-policy header must be present");
+    assert!(
+        csp_hdr.contains("'wasm-unsafe-eval'"),
+        "CSP must allow WebAssembly instantiation ('wasm-unsafe-eval'): {csp_hdr}"
+    );
+    assert!(
+        csp_hdr.contains("worker-src 'self' blob:"),
+        "CSP must allow WebAssembly worker blobs (worker-src 'self' blob:): {csp_hdr}"
+    );
+
+    // Missing static `.js` and `.wasm` assets MUST return 404 Not Found (never 200 SPA HTML).
+    for missing_asset in [
+        "/dashboard/_app/immutable/chunks/nonexistent_missing_chunk.js",
+        "/dashboard/wasm/nonexistent_missing_module.wasm",
+    ] {
+        let asset_res = own(&app, "GET", missing_asset, None).await;
+        assert_eq!(
+            asset_res.status,
+            StatusCode::NOT_FOUND,
+            "missing static asset `{missing_asset}` must return 404, got {}: {}",
+            asset_res.status,
+            asset_res.body
+        );
+    }
+
+    // Intact populated Strata store must report `status: "healthy"` on `/api/health`.
+    let _health_mem = remember(
+        &storage,
+        "Intact Strata log health check record",
+        &["health-probe"],
+    );
+    let health_res = own(&app, "GET", "/api/health", None).await;
+    assert_eq!(health_res.status, StatusCode::OK, "{}", health_res.body);
+    let health_json = health_res.json();
+    assert_eq!(
+        health_json["status"],
+        serde_json::json!("healthy"),
+        "intact Strata store must report healthy status: {health_json}"
     );
 
     // 2. cinema_proof_frame shapes ALLOW vs STOP frames strictly without spawning external processes.
@@ -1871,6 +1983,27 @@ async fn observatory_why_explains_stops_memories_and_files_with_causal_lineage()
         "crates/vestige-mcp/src/dashboard/mod.rs"
     )));
 
+    // Case A2: Allowed command explanation returns emerald `focusKind: "allow"` (never crimson `"stop"`!)
+    let allow_reply = own(
+        &app,
+        "GET",
+        "/api/observatory/why?decision=ALLOW&target=crates/vestige-mcp/src/dashboard/handlers.rs&session=sess-why-9",
+        None,
+    )
+    .await;
+    assert_eq!(allow_reply.status, StatusCode::OK, "{}", allow_reply.body);
+    let allow_why = allow_reply.json();
+    assert_eq!(
+        allow_why["focusKind"],
+        serde_json::json!("allow"),
+        "allowed command must return focusKind='allow', got: {allow_why}"
+    );
+    assert_ne!(
+        allow_why["verdict"]["decision"],
+        serde_json::json!("STOP"),
+        "allowed command must never synthesize STOP verdict: {allow_why}"
+    );
+
     // Case B2: File filter focus
     let file_reply = own(
         &app,
@@ -2092,108 +2225,4 @@ async fn dashboard_blocks_get_cross_site_spoofed_origin_symlinks_ws_hijack_and_e
         assert_eq!(latest_res.status, StatusCode::FORBIDDEN);
         assert_eq!(appeal_res.status, StatusCode::FORBIDDEN);
     }
-}
-
-#[tokio::test]
-async fn observatory_coop_coep_cinema_proof_frame_and_precedent_execution_fields_stacked() {
-    let (_dir, storage) = strata();
-    let app = router(&storage);
-
-    // 1. Observatory bootstrap endpoint carries COOP + COEP isolation headers.
-    let req = Request::builder()
-        .method("GET")
-        .uri("/api/observatory/bootstrap")
-        .header("host", HOST)
-        .header("origin", OWN_ORIGIN)
-        .body(Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        resp.headers()
-            .get("cross-origin-opener-policy")
-            .and_then(|v| v.to_str().ok()),
-        Some("same-origin")
-    );
-    assert_eq!(
-        resp.headers()
-            .get("cross-origin-embedder-policy")
-            .and_then(|v| v.to_str().ok()),
-        Some("require-corp")
-    );
-
-    // 2. cinema_proof_frame shapes ALLOW vs STOP frames strictly without spawning external processes.
-    let allow_frame = vestige_mcp::dashboard::handlers::cinema_proof_frame(&serde_json::json!({
-        "decision": "ALLOW",
-    }));
-    assert_eq!(allow_frame["stop"], serde_json::json!(false));
-    assert_eq!(allow_frame["kind"], serde_json::json!("not-stop"));
-
-    let digest_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let stop_frame = vestige_mcp::dashboard::handlers::cinema_proof_frame(&serde_json::json!({
-        "decision": "STOP",
-        "digest": digest_hex,
-        "commitment": "OP-006",
-        "chain_break": false,
-    }));
-    assert_eq!(stop_frame["stop"], serde_json::json!(true));
-    assert_eq!(stop_frame["kind"], serde_json::json!("stop"));
-    assert_eq!(
-        stop_frame["proof_handle"],
-        serde_json::json!("op-receipt-0123456789abcdef")
-    );
-    assert_eq!(stop_frame["tool_process_created"], serde_json::json!(false));
-
-    // 3. precedent::execute_wide_in_home preserves execution fields, derives runtime, and masks secrets.
-    let op_home = tempfile::tempdir().unwrap();
-    let receipts_dir = op_home.path().join("receipts");
-    std::fs::create_dir_all(&receipts_dir).unwrap();
-    let today_file = receipts_dir.join(format!("{}.jsonl", chrono::Utc::now().format("%Y-%m-%d")));
-    let rec = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339(),
-        "decision": "STOP",
-        "source": "vestige-hook:cursor",
-        "session": "sess-exec-fields",
-        "cwd": op_home.path().to_string_lossy(),
-        "tool": "Bash",
-        "action_preview": "curl api",
-        "rule": "OP-006",
-        "commitment": "OP-006",
-        "why": "blocked command",
-        "owasp_asi": "ASI01",
-        "latency_us": 142,
-        "event": "PreToolUse",
-        "target": "deploy token=testval123",
-        "command": "curl api_key=testval123 https://example.com",
-        "call": "Bash(deploy)",
-        "provider_id": "anthropic",
-        "prev": "0".repeat(64),
-        "digest": digest_hex,
-    });
-    std::fs::write(
-        &today_file,
-        format!("{}\n", serde_json::to_string(&rec).unwrap()),
-    )
-    .unwrap();
-
-    let wide = vestige_mcp::tools::precedent::execute_wide_in_home(
-        op_home.path(),
-        Some(serde_json::json!({ "since": "24h", "limit": 10 })),
-        100,
-    )
-    .unwrap();
-    let items = wide["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1, "expected 1 wide precedent item: {wide}");
-    let item = &items[0];
-    assert_eq!(item["owasp_asi"], serde_json::json!("ASI01"));
-    assert_eq!(item["latency_us"], serde_json::json!(142));
-    assert_eq!(item["event"], serde_json::json!("PreToolUse"));
-    assert_eq!(item["call"], serde_json::json!("Bash(deploy)"));
-    assert_eq!(item["provider_id"], serde_json::json!("anthropic"));
-    assert_eq!(item["runtime"], serde_json::json!("cursor"));
-    assert_eq!(item["target"], serde_json::json!("deploy [REDACTED]"));
-    assert_eq!(
-        item["command"],
-        serde_json::json!("curl [REDACTED] https://example.com")
-    );
 }

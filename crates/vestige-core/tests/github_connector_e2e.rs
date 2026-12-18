@@ -1,6 +1,15 @@
 //! Loopback HTTP GitHub Connector E2E Test.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::format_push_string,
+    clippy::semicolon_if_nothing_returned,
+    clippy::match_same_arms,
+    reason = "feature-gated integration test harness"
+)]
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -286,7 +295,7 @@ async fn comment_fetch_recovers_after_one_transient_failure() {
     let page = conn.fetch_updated(None, None).await.unwrap();
     assert_eq!(page.records.len(), 1, "retry succeeded -> record persists");
     assert!(page.records[0].content.contains("a comment"));
-    assert!(page.skipped.is_empty());
+    assert_eq!(page.skipped.len(), 0);
 }
 
 #[tokio::test]

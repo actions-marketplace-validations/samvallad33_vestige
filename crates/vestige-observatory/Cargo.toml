@@ -17,7 +17,7 @@ bytemuck = { workspace = true }
 cubecl = { version = "0.9", default-features = false, features = ["wgpu", "std"] }
 cubecl-common = { version = "0.9", features = ["serde"] }
 vestige-telemetry = { workspace = true, default-features = false }
-wgpu = { version = "26", features = ["wgsl"] }
+wgpu = { version = "31", features = ["wgsl"] }
 
 [dev-dependencies]
 naga = { version = "26", default-features = false, features = ["wgsl-in"] }

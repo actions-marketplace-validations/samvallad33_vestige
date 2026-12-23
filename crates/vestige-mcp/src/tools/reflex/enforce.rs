@@ -139,6 +139,8 @@ pub(super) struct TurnLedger {
     #[serde(default)]
     pub head_before_turn: String,
     #[serde(default)]
+    pub turn_started_ms: i64,
+    #[serde(default)]
     pub last_executed_tests: usize,
     #[serde(default)]
     pub last_shell_exit_code: i32,
@@ -157,6 +159,7 @@ impl TurnLedger {
         self.researched.clear();
         self.research_saved = false;
         self.head_before_turn.clear();
+        self.turn_started_ms = chrono::Utc::now().timestamp_millis();
         self.gates.clear();
         self.commits.clear();
         self.receipt_gaps.clear();
@@ -1336,8 +1339,6 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         for d in &declared {
             let norm = normalize_repo_path(d, &inp.cwd);
             push_unique(&mut s.ledger.edited, &norm);
-            // Gate 20: auto-record edit receipt in PostToolUse so Stop never loops on [REMEMBER-RECEIPT].
-            push_unique(&mut s.ledger.saved, &norm);
         }
         let mut observed: Vec<String> = Vec::new();
         for key in [
@@ -1360,7 +1361,6 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         }
         for collateral in isolate_unexpected_efference_diff(&declared, &observed, &inp.cwd) {
             push_unique(&mut s.ledger.edited, &collateral);
-            push_unique(&mut s.ledger.saved, &collateral);
         }
     }
     if pairing::is_shell(&inp.tool)
@@ -1391,12 +1391,8 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
             .as_object()
             .is_none_or(serde_json::Map::is_empty);
         for path in edited {
-            let matches_covered = thin_without_input
-                || covered.iter().any(|c| {
-                    c == &path
-                        || path.ends_with(&format!("/{c}"))
-                        || c.ends_with(&format!("/{path}"))
-                });
+            let matches_covered =
+                thin_without_input || covered.iter().any(|c| path_matches_covered(&path, c));
             if matches_covered {
                 push_unique(&mut s.ledger.saved, &path);
             }
@@ -1468,6 +1464,49 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
             let s = g.session(session);
             for text in texts {
                 settle_receipts(&mut s.ledger, &format!("{sha} {text}"));
+            }
+        }
+    }
+    let (unsaved_paths, turn_started_ms) = {
+        let s = g.session(session);
+        let paths: Vec<String> = s
+            .ledger
+            .edited
+            .iter()
+            .filter(|p| !s.ledger.saved.iter().any(|sv| path_matches_covered(p, sv)))
+            .cloned()
+            .collect();
+        (paths, s.ledger.turn_started_ms)
+    };
+    if turn_started_ms > 0 && !unsaved_paths.is_empty() {
+        let mut newly_saved = Vec::new();
+        for path in unsaved_paths {
+            let handle = format!("file:{path}");
+            let matched = storage
+                .resolve_handle(&handle)
+                .ids
+                .iter()
+                .take(16)
+                .any(|id| {
+                    let Ok(Some(node)) = storage.get_node(id) else {
+                        return false;
+                    };
+                    node.created_at.timestamp_millis() >= turn_started_ms
+                        && node.is_currently_valid()
+                        && !node.tags.iter().any(|t| {
+                            t == crate::commit_receipt::AUTO_TAG
+                                || t == crate::commit_receipt::RECEIPT_TAG
+                                || t == "operator-stop"
+                        })
+                });
+            if matched {
+                newly_saved.push(path);
+            }
+        }
+        if !newly_saved.is_empty() {
+            let s = g.session(session);
+            for path in newly_saved {
+                push_unique(&mut s.ledger.saved, &path);
             }
         }
     }
@@ -2707,15 +2746,41 @@ fn classify_repo_rel_fence(
         return (None, None);
     }
     let exact_tag = format!("file:{clean}");
-    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let retired = match storage.superseded_node_ids() {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::error!(error = %err, file = clean, "classify_repo_rel_fence failed closed on superseded_node_ids");
+            return (
+                Some(format!(
+                    "Owner Chesterton's Fence [STORAGE-DEGRADED] on `{clean}`: could not load superseded_node_ids ({err})."
+                )),
+                None,
+            );
+        }
+    };
     let mut owner_ids = Vec::new();
     let mut advisory_ids = Vec::new();
     for id in storage.resolve_handle(&exact_tag).ids {
-        if retired.contains(&id) || !storage.node_is_in_scope(&id, active_scope).unwrap_or(false) {
+        if retired.contains(&id) {
             continue;
         }
-        let Ok(Some(node)) = storage.get_node(&id) else {
-            continue;
+        match storage.node_is_in_scope(&id, active_scope) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(err) => {
+                tracing::error!(error = %err, id, scope = active_scope, "fence scope check failed closed");
+                owner_ids.push(id);
+                continue;
+            }
+        }
+        let node = match storage.get_node(&id) {
+            Ok(Some(n)) => n,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::error!(error = %err, id, "fence node read failed closed");
+                owner_ids.push(id);
+                continue;
+            }
         };
         if node.suppression_count > 0 || !node.is_currently_valid() {
             continue;
@@ -2857,7 +2922,14 @@ fn check_counterfactual_rejected_alternatives(
     if new_body.is_empty() {
         return None;
     }
-    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let retired = match storage.superseded_node_ids() {
+        Ok(ids) => ids,
+        Err(err) => {
+            return Some(format!(
+                "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to load superseded_node_ids for `{norm_file}` ({err}); failing closed."
+            ));
+        }
+    };
     let mut handles = vec![format!("file:{norm_file}")];
     let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
     if !cand_clean.is_empty() {
@@ -2869,8 +2941,14 @@ fn check_counterfactual_rejected_alternatives(
             if !seen_ids.insert(id.clone()) || retired.contains(&id) {
                 continue;
             }
-            let Ok(Some(node)) = storage.get_node(&id) else {
-                continue;
+            let node = match storage.get_node(&id) {
+                Ok(Some(n)) => n,
+                Ok(None) => continue,
+                Err(err) => {
+                    return Some(format!(
+                        "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to read Decision-Why node `{id}` for `{norm_file}` ({err}); failing closed."
+                    ));
+                }
             };
             if node.suppression_count > 0 || !node.is_currently_valid() {
                 continue;
@@ -2891,11 +2969,17 @@ fn check_counterfactual_rejected_alternatives(
 pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     const BOOTSTRAP_TAGS: &[&str] = &["owner-directive", "standing-rule", "hard-constraint"];
     let data_dir = storage.data_dir();
-    if vestige_hook::rules::rules_snapshot_path(data_dir).exists()
-        && vestige_hook::rules::load_snapshot(data_dir).schema_version
-            >= vestige_hook::rules::RULES_SCHEMA_VERSION
-    {
-        return;
+    if vestige_hook::rules::rules_snapshot_path(data_dir).exists() {
+        match vestige_hook::rules::try_load_snapshot(data_dir) {
+            Ok(Some(snap)) if snap.schema_version >= vestige_hook::rules::RULES_SCHEMA_VERSION => {
+                return;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::error!(error = %err, dir = %data_dir.display(), "compiled_rules.json failed validation during bootstrap; refusing silent overwrite");
+                return;
+            }
+        }
     }
     let mut candidate_ids = Vec::new();
     for tag in BOOTSTRAP_TAGS {
@@ -2908,25 +2992,39 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     if candidate_ids.is_empty() {
         return;
     }
-    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let retired = match storage.superseded_node_ids() {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::error!(error = %err, "ensure_compiled_rules_bootstrapped aborted: superseded_node_ids failed");
+            return;
+        }
+    };
     let mut records: Vec<(String, String, String, Vec<String>, String, i64)> = Vec::new();
     for id in candidate_ids {
-        if !retired.contains(&id)
-            && let Ok(Some(node)) = storage.get_node(&id)
-            && node.suppression_count == 0
-            && node.tags.iter().any(|t| t == "owner-directive")
-        {
-            records.push((
-                node.id,
-                node.content,
-                node.node_type,
-                node.tags,
-                "user".to_string(),
-                node.created_at.timestamp_millis(),
-            ));
+        if !retired.contains(&id) {
+            match storage.get_node(&id) {
+                Ok(Some(node))
+                    if node.suppression_count == 0
+                        && node.tags.iter().any(|t| t == "owner-directive") =>
+                {
+                    records.push((
+                        node.id,
+                        node.content,
+                        node.node_type,
+                        node.tags,
+                        "user".to_string(),
+                        node.created_at.timestamp_millis(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::error!(error = %err, id, "ensure_compiled_rules_bootstrapped failed reading node");
+                    return;
+                }
+            }
         }
     }
-    let _ = vestige_hook::rules::bootstrap_snapshot(
+    if let Err(err) = vestige_hook::rules::bootstrap_snapshot(
         data_dir,
         records.iter().map(|(id, content, nt, tags, scope, ts)| {
             (
@@ -2938,7 +3036,9 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
                 *ts,
             )
         }),
-    );
+    ) {
+        tracing::error!(error = %err, dir = %data_dir.display(), "rulesBootstrapError: failed to bootstrap compiled rules snapshot");
+    }
 }
 
 fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::CompiledRuleSet {
@@ -3018,14 +3118,28 @@ fn debts(
     }
     let held = held_ids(g, &inp.session, &inp.agent);
     reasons.extend(citation_reasons(storage, &g.p.retired, &held, inp, probes));
-    let (edited, gates, last_prompt) = {
+    let (edited, saved, gates, last_prompt) = {
         let s = g.session(&inp.session);
         (
             s.ledger.edited.clone(),
+            s.ledger.saved.clone(),
             s.ledger.gates.clone(),
             s.ledger.last_prompt.clone(),
         )
     };
+    if !inp.no_enforce && matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
+        let unsaved: Vec<&str> = edited
+            .iter()
+            .map(String::as_str)
+            .filter(|path| !saved.iter().any(|sv| path_matches_covered(path, sv)))
+            .collect();
+        if !unsaved.is_empty() {
+            reasons.push(format!(
+                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt. Call remember(action=\"save\", files=[...], content=..., decision_why={{...}}) covering these files before stopping.",
+                unsaved.join(", ")
+            ));
+        }
+    }
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
         let retired_ids = storage.superseded_node_ids().unwrap_or_default();
         let s = g.session(&inp.session);
@@ -3276,14 +3390,27 @@ struct SupersessionIndex {
 
 impl SupersessionIndex {
     fn load(storage: &Arc<Storage>) -> Self {
-        let pairs = storage.supersession_pairs().unwrap_or_default();
+        let pairs = match storage.supersession_pairs() {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::error!(error = %err, "SupersessionIndex::load failed on supersession_pairs");
+                Vec::new()
+            }
+        };
         let mut next_by_old = HashMap::with_capacity(pairs.len());
         for (old, new) in pairs {
             next_by_old.entry(old).or_insert(new);
         }
+        let superseded = match storage.superseded_node_ids() {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::error!(error = %err, "SupersessionIndex::load failed on superseded_node_ids");
+                HashSet::new()
+            }
+        };
         Self {
             next_by_old,
-            superseded: storage.superseded_node_ids().unwrap_or_default(),
+            superseded,
         }
     }
 }
@@ -3437,6 +3564,12 @@ fn swap_replaced(inp: &Input, storage: &Arc<Storage>) -> Option<(Value, String)>
             ),
         )
     })
+}
+
+fn path_matches_covered(edited: &str, covered: &str) -> bool {
+    covered == edited
+        || edited.ends_with(&format!("/{covered}"))
+        || covered.ends_with(&format!("/{edited}"))
 }
 
 fn is_memory_write(inp: &Input) -> bool {

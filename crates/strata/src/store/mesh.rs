@@ -445,9 +445,10 @@ fn gap_seq(gap: &strata::gate::record::GapRecord) -> u64 {
 }
 
 fn read_replica_entry(path: &Path) -> Option<(String, Vec<FrameRecord>)> {
-    let key: [u8; 32] = fs::read(path.join("writer.pub")).ok()?.try_into().ok()?;
-    let verifying = VerifyingKey::from_bytes(&key).ok()?;
-    let frames = strata::read_replica_frames(path, &verifying).ok()?;
+    let key_bytes = fs::read(path.join("writer.pub")).ok()?; // SILENT-OK: pure no-tracing crate; caller skips unreadable peer dir
+    let key: [u8; 32] = key_bytes.try_into().ok()?; // SILENT-OK: pure no-tracing crate; rejects malformed writer.pub length
+    let verifying = VerifyingKey::from_bytes(&key).ok()?; // SILENT-OK: pure no-tracing crate; rejects invalid Ed25519 key
+    let frames = strata::read_replica_frames(path, &verifying).ok()?; // SILENT-OK: pure no-tracing crate; rejects unverified peer frames
     Some((writer_did(&key), frames))
 }
 
@@ -1192,9 +1193,10 @@ impl StrataStore {
     }
 
     fn chains(&self, extra: Option<&(String, u64)>) -> Vec<ChainIn> {
+        let local_frames = self.log.read_frames(1).unwrap_or_default(); // SILENT-OK: pure no-tracing crate; matches existing chains() contract
         let mut chains = vec![ChainIn {
             writer: self.writer_did(),
-            frames: self.log.read_frames(1).unwrap_or_default(),
+            frames: local_frames,
             admitted_to: u64::MAX,
         }];
         if let Ok(entries) = fs::read_dir(self.dir.join("mesh/chains")) {
@@ -1849,6 +1851,10 @@ fn linearize(effects: &[EffectIn]) -> (Vec<usize>, Vec<Vec<usize>>) {
     (order, forward)
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "in-memory borsh serialization of typed mesh records cannot fail"
+)]
 fn borsh_bytes<T: BorshSerialize>(value: &T) -> Vec<u8> {
-    borsh::to_vec(value).unwrap_or_default()
+    borsh::to_vec(value).expect("strata-mesh: borsh serialization failed")
 }

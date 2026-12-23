@@ -278,11 +278,10 @@ fn load_intent_state(dir: &Path) -> Result<IntentDurable, StoreError> {
             });
         offset += total;
     }
-    if bytes.len() > offset
-        && let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path)
-    {
-        let _ = file.set_len(offset as u64);
-        let _ = file.sync_all();
+    if bytes.len() > offset {
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.set_len(offset as u64)?;
+        file.sync_all()?;
     }
     Ok(IntentDurable {
         index,
@@ -703,16 +702,23 @@ impl GateAdmissionTracker {
             }
             RecordKind::Gate => {
                 self.gate_log.insert(gseq, log_seq);
-                if let Ok(g) = GateRecord::try_from_slice(payload) {
-                    self.gates_for
-                        .entry(g.propose_seq)
-                        .or_default()
-                        .push((gseq, g));
+                match GateRecord::try_from_slice(payload) {
+                    Ok(g) => {
+                        self.gates_for
+                            .entry(g.propose_seq)
+                            .or_default()
+                            .push((gseq, g));
+                    }
+                    Err(_) => {
+                        return None;
+                    }
                 }
                 None
             }
             RecordKind::Effect => {
-                let effect = EffectRecord::try_from_slice(payload).ok()?;
+                let Ok(effect) = EffectRecord::try_from_slice(payload) else {
+                    return None;
+                };
                 let propose = self.propose_at.get(&effect.propose_seq)?;
                 if propose.action_hash != effect.action_hash {
                     return None;
@@ -3326,8 +3332,8 @@ impl StrataStore {
     }
 
     fn read_meta_from(path: &Path) -> Option<StoreMeta> {
-        let bytes = std::fs::read(path).ok()?;
-        let meta = StoreMeta::try_from_slice(&bytes).ok()?;
+        let bytes = std::fs::read(path).ok()?; // SILENT-OK: pure no-tracing crate; absent/unreadable meta triggers replay fallback
+        let meta = StoreMeta::try_from_slice(&bytes).ok()?; // SILENT-OK: pure no-tracing crate; corrupt meta triggers replay fallback
         (meta.magic == *b"STRSTME1").then_some(meta)
     }
 
